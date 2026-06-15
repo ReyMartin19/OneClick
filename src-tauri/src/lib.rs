@@ -2,12 +2,40 @@ use std::collections::HashSet;
 use std::env;
 use tauri::Manager;
 
-#[tauri::command]
-fn launch_apps(paths: Vec<String>) -> Result<(), String> {
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[derive(serde::Deserialize, serde::Serialize, Clone)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum LaunchEntry {
+    App { path: String },
+    File { path: String, opener: Option<String> },
+}
+
+fn launch_entries(entries: &[LaunchEntry]) -> Result<(), String> {
     let mut errors = Vec::new();
-    for path in &paths {
-        if let Err(e) = std::process::Command::new(path).spawn() {
-            errors.push(format!("{}: {}", path, e));
+    for entry in entries {
+        let label = match entry {
+            LaunchEntry::App { path } | LaunchEntry::File { path, .. } => path.as_str(),
+        };
+        let result = match entry {
+            LaunchEntry::App { path } => std::process::Command::new(path).spawn(),
+            LaunchEntry::File { path, opener: Some(opener) } => {
+                std::process::Command::new(opener).arg(path).spawn()
+            }
+            LaunchEntry::File { path, opener: None } => {
+                let mut cmd = std::process::Command::new("cmd");
+                cmd.args(["/C", "start", "", path]);
+                #[cfg(windows)]
+                cmd.creation_flags(CREATE_NO_WINDOW);
+                cmd.spawn()
+            }
+        };
+        if let Err(e) = result {
+            errors.push(format!("{}: {}", label, e));
         }
     }
     if errors.is_empty() {
@@ -15,6 +43,28 @@ fn launch_apps(paths: Vec<String>) -> Result<(), String> {
     } else {
         Err(errors.join("\n"))
     }
+}
+
+fn parse_entries(value: &serde_json::Value) -> Vec<LaunchEntry> {
+    value
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    if let Some(s) = v.as_str() {
+                        Some(LaunchEntry::App { path: s.to_string() })
+                    } else {
+                        serde_json::from_value(v.clone()).ok()
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn launch_apps(entries: Vec<LaunchEntry>) -> Result<(), String> {
+    launch_entries(&entries)
 }
 
 #[tauri::command]
@@ -27,8 +77,7 @@ fn save_groups(app: tauri::AppHandle, data: String) -> Result<(), String> {
 
     std::fs::create_dir_all(path.parent().unwrap())
         .map_err(|e| e.to_string())?;
-    std::fs::write(path, data)
-        .map_err(|e| e.to_string())
+    std::fs::write(path, data).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -43,8 +92,7 @@ fn load_groups(app: tauri::AppHandle) -> Result<String, String> {
         return Ok("{}".to_string());
     }
 
-    std::fs::read_to_string(path)
-        .map_err(|e| e.to_string())
+    std::fs::read_to_string(path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -81,17 +129,28 @@ fn create_shortcut(_app: tauri::AppHandle, group_name: String) -> Result<(), Str
 #[tauri::command]
 fn launch_group(app: tauri::AppHandle, group_name: String) -> Result<(), String> {
     let raw = load_groups(app.clone())?;
-    let groups: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let groups: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
 
-    if let Some(paths) = groups.get(&group_name).and_then(|v| v.as_array()) {
-        let paths: Vec<String> = paths.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
-        if paths.is_empty() {
-            return Err("No apps in this group".to_string());
-        }
-        launch_apps(paths)
+    let entries: Vec<LaunchEntry> = if let Some(obj) = groups.as_object() {
+        obj.get(&group_name)
+            .map(parse_entries)
+            .unwrap_or_default()
+    } else if let Some(arr) = groups.as_array() {
+        arr.iter()
+            .find(|v| v.get("name").and_then(|n| n.as_str()) == Some(&group_name))
+            .and_then(|v| v.get("apps"))
+            .map(parse_entries)
+            .unwrap_or_default()
     } else {
-        Err(format!("Group '{}' not found", group_name))
+        return Err("Invalid groups.json format".to_string());
+    };
+
+    if entries.is_empty() {
+        return Err("No apps in this group".to_string());
     }
+
+    launch_entries(&entries)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -184,42 +243,30 @@ fn run_headless(group_name: &str) -> Result<(), String> {
         .join("com.rey-martin.app-launcher")
         .join("groups.json");
 
-    let raw = std::fs::read_to_string(&app_data_dir).map_err(|e| format!("Could not read {}: {}", app_data_dir.display(), e))?;
+    let raw = std::fs::read_to_string(&app_data_dir).map_err(|e| {
+        format!("Could not read {}: {}", app_data_dir.display(), e)
+    })?;
 
-    let groups: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let groups: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
 
-    let paths: Vec<String> = if let Some(obj) = groups.as_object() {
-        // old format: { "name": ["path1", "path2"] }
+    let entries: Vec<LaunchEntry> = if let Some(obj) = groups.as_object() {
         obj.get(group_name)
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .map(parse_entries)
             .unwrap_or_default()
     } else if let Some(arr) = groups.as_array() {
-        // new format: [ { "name": "x", "apps": ["path1"] } ]
         arr.iter()
             .find(|v| v.get("name").and_then(|n| n.as_str()) == Some(group_name))
             .and_then(|v| v.get("apps"))
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .map(parse_entries)
             .unwrap_or_default()
     } else {
         return Err("Invalid groups.json format".to_string());
     };
 
-    if paths.is_empty() {
+    if entries.is_empty() {
         return Err(format!("Group '{}' not found or empty", group_name));
     }
 
-    let mut errors = Vec::new();
-    for path in &paths {
-        if let Err(e) = std::process::Command::new(path).spawn() {
-            errors.push(format!("{}: {}", path, e));
-        }
-    }
-
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("\n"))
-    }
+    launch_entries(&entries)
 }

@@ -3,14 +3,29 @@ import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 
+type LaunchEntry =
+  | { type: 'app'; path: string }
+  | { type: 'file'; path: string; opener: string | null }
+
 interface GroupEntry {
   name: string
-  apps: string[]
+  apps: LaunchEntry[]
 }
 
 interface AppEntry {
   name: string
   path: string
+}
+
+function migrateEntry(e: unknown): LaunchEntry {
+  if (typeof e === 'string') return { type: 'app', path: e }
+  const obj = e as Record<string, unknown>
+  if (obj.type === 'app') return { type: 'app', path: obj.path as string }
+  return {
+    type: 'file',
+    path: obj.path as string,
+    opener: obj.opener === undefined || obj.opener === null ? null : (obj.opener as string),
+  }
 }
 
 const groups = ref<GroupEntry[]>([])
@@ -30,6 +45,8 @@ const renaming = ref<string | null>(null)
 const renameInput = ref('')
 const dragIndex = ref<number | null>(null)
 const dragOverIndex = ref<number | null>(null)
+const entryType = ref<'app' | 'file'>('app')
+
 
 const groupNames = computed(() => groups.value.map(g => g.name))
 
@@ -57,9 +74,25 @@ async function loadGroups() {
     const raw = await invoke<string>('load_groups')
     const data = JSON.parse(raw)
     if (Array.isArray(data)) {
-      groups.value = data
+      groups.value = data.map((g: Record<string, unknown>) => ({
+        name: g.name as string,
+        apps: (g.apps as unknown[] ?? []).map(migrateEntry),
+      }))
+      let changed = false
+      for (const g of data) {
+        const ga = g.apps as unknown[]
+        if (ga && ga.some((e: unknown) => typeof e === 'string')) {
+          changed = true
+          break
+        }
+      }
+      if (changed) saveGroups()
     } else if (typeof data === 'object' && data !== null) {
-      groups.value = Object.entries(data).map(([name, apps]) => ({ name, apps: apps as string[] }))
+      groups.value = Object.entries(data as Record<string, unknown[]>).map(([name, apps]) => ({
+        name,
+        apps: (apps ?? []).map(migrateEntry),
+      }))
+      saveGroups()
     }
     if (groupNames.value.length > 0) selectedGroup.value = groupNames.value[0]
   } catch {
@@ -192,25 +225,29 @@ function onDragEnd() {
   document.body.classList.remove('dragging')
 }
 
-// ── App management ───────────────────────────────────────────────────────
+// ── App / File management ────────────────────────────────────────────────
 
 async function browseForApp() {
-  const result = await open({
-    filters: [{ name: 'Executable', extensions: ['exe'] }],
-    multiple: false,
-  })
+  const filter = entryType.value === 'app'
+    ? [{ name: 'Executable', extensions: ['exe'] }]
+    : [{ name: 'All files', extensions: ['*'] }]
+  const result = await open({ filters: filter, multiple: false })
   if (result) appPathInput.value = result as string
 }
 
 function addApp() {
   const path = appPathInput.value.trim()
-  if (!path) return showStatus('Enter or browse an app path', 'error')
+  if (!path) return showStatus('Enter or browse a path', 'error')
   if (!selectedGroup.value) return showStatus('Select a group first', 'error')
   const entry = getGroup(selectedGroup.value)
-  if (entry && !entry.apps.includes(path)) {
-    entry.apps.push(path)
+  if (entry && !entry.apps.some(a => a.path === path)) {
+    if (entryType.value === 'app') {
+      entry.apps.push({ type: 'app', path })
+    } else {
+      entry.apps.push({ type: 'file', path, opener: null })
+    }
     saveGroups()
-    showStatus('App added', 'success')
+    showStatus(entryType.value === 'app' ? 'App added' : 'File added', 'success')
   }
   appPathInput.value = ''
 }
@@ -219,20 +256,20 @@ function removeApp() {
   if (!selectedGroup.value || !selectedApp.value) return
   const entry = getGroup(selectedGroup.value)
   if (entry) {
-    entry.apps = entry.apps.filter(a => a !== selectedApp.value)
+    entry.apps = entry.apps.filter(a => a.path !== selectedApp.value)
   }
   selectedApp.value = null
   saveGroups()
-  showStatus('App removed', 'success')
+  showStatus('Removed', 'success')
 }
 
 async function launchGroup() {
   if (!selectedGroup.value) return
   const apps = groupApps(selectedGroup.value)
-  if (apps.length === 0) return showStatus('No apps in this group', 'error')
+  if (apps.length === 0) return showStatus('No entries in this group', 'error')
   try {
-    await invoke('launch_apps', { paths: apps })
-    showStatus(`Launched ${apps.length} app${apps.length > 1 ? 's' : ''}`, 'success')
+    await invoke('launch_apps', { entries: apps })
+    showStatus(`Launched ${apps.length} item${apps.length > 1 ? 's' : ''}`, 'success')
   } catch (e) {
     showStatus(String(e), 'error')
   }
@@ -275,6 +312,7 @@ function toggleAppPicker() {
 
 function pickApp(app: AppEntry) {
   appPathInput.value = app.path
+  entryType.value = 'app'
   showAppPicker.value = false
 }
 
@@ -308,6 +346,21 @@ function appDir(path: string) {
   const parts = path.split(/[\\/]/)
   parts.pop()
   return parts.join('\\')
+}
+
+function openerLabel(entry: LaunchEntry): string {
+  if (entry.type === 'app') return ''
+  return 'Opens with default app'
+}
+
+function entrySubtitle(entry: LaunchEntry): string {
+  if (entry.type === 'app') return appDir(entry.path)
+  return openerLabel(entry)
+}
+
+function entryBadge(entry: LaunchEntry): string {
+  if (entry.type === 'app') return appName(entry.path).charAt(0).toUpperCase()
+  return 'F'
 }
 
 function showStatus(msg: string, type: 'success' | 'error') {
@@ -393,28 +446,31 @@ function showStatus(msg: string, type: 'success' | 'error') {
 
       <div class="app-list">
         <div
-          v-for="path in currentApps"
-          :key="path"
+          v-for="entry in currentApps"
+          :key="entry.path"
           class="app-item"
-          :class="{ selected: selectedApp === path }"
-          @click="selectedApp = path"
+          :class="{
+            selected: selectedApp === entry.path,
+            'app-item--file': entry.type === 'file'
+          }"
+          @click="selectedApp = entry.path"
         >
-          <div class="app-icon">
-            {{ appName(path).charAt(0).toUpperCase() }}
+          <div class="app-icon" :class="{ 'app-icon--file': entry.type === 'file' }">
+            {{ entryBadge(entry) }}
           </div>
           <div class="app-info">
-            <span class="app-label">{{ appName(path) }}</span>
-            <span class="app-path">{{ appDir(path) }}</span>
+            <span class="app-label">{{ appName(entry.path) }}</span>
+            <span class="app-path">{{ entrySubtitle(entry) }}</span>
           </div>
           <button
             class="app-remove"
-            @click.stop="selectedApp = path; removeApp()"
+            @click.stop="selectedApp = entry.path; removeApp()"
             title="Remove"
           >✕</button>
         </div>
 
         <div v-if="currentApps.length === 0 && selectedGroup" class="empty-apps">
-          No apps in this group yet
+          No entries in this group yet
         </div>
         <div v-if="!selectedGroup" class="empty-apps">
           ← Select or create a group
@@ -422,17 +478,30 @@ function showStatus(msg: string, type: 'success' | 'error') {
       </div>
 
       <div class="add-app-row">
-        <p class="input-label">App path</p>
+        <p class="input-label">Entry path</p>
+        <div class="type-toggle">
+          <button
+            class="type-btn"
+            :class="{ active: entryType === 'app' }"
+            @click="entryType = 'app'"
+          >App</button>
+          <button
+            class="type-btn"
+            :class="{ active: entryType === 'file' }"
+            @click="entryType = 'file'"
+          >File</button>
+        </div>
         <div class="path-row">
           <input
             v-model="appPathInput"
             class="input"
-            placeholder="C:\path\to\app.exe"
+            :placeholder="entryType === 'app' ? 'C:\\path\\to\\app.exe' : 'C:\\path\\to\\file'"
             @keyup.enter="addApp"
           />
           <div class="btn-group">
-            <button class="btn btn-muted btn-sm" @click="browseForApp">Browse</button>
+            <button class="btn btn-muted btn-sm" @click="browseForApp">{{ entryType === 'file' ? 'Browse File' : 'Browse' }}</button>
             <button
+              v-if="entryType === 'app'"
               class="btn btn-muted btn-sm"
               @click.stop="toggleAppPicker"
             >Apps ▾</button>
@@ -462,6 +531,7 @@ function showStatus(msg: string, type: 'success' | 'error') {
             </div>
           </div>
         </div>
+
         <button
           class="btn btn-accent btn-sm"
           @click="addApp"
@@ -559,7 +629,6 @@ body {
 }
 .group-item.dragging { opacity: 0.4; }
 body.dragging .group-item > * { pointer-events: none; }
-
 
 .group-dot {
   width: 5px; height: 5px;
@@ -721,6 +790,10 @@ body.dragging .group-item > * { pointer-events: none; }
   background: rgba(115,100,255,0.1);
   border-color: rgba(115,100,255,0.3);
 }
+.app-item--file.selected {
+  background: rgba(255,160,60,0.1);
+  border-color: rgba(255,160,60,0.3);
+}
 
 .app-icon {
   width: 30px; height: 30px;
@@ -731,6 +804,10 @@ body.dragging .group-item > * { pointer-events: none; }
   font-weight: 600;
   font-size: 13px;
   flex-shrink: 0;
+}
+.app-icon--file {
+  background: rgba(255,160,60,0.18);
+  color: #f0b860;
 }
 
 .app-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
@@ -771,6 +848,33 @@ body.dragging .group-item > * { pointer-events: none; }
   color: #555570;
   margin-bottom: 6px;
   text-transform: uppercase;
+}
+
+.type-toggle {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.type-btn {
+  flex: 1;
+  padding: 6px 0;
+  background: rgba(255,255,255,0.05);
+  border: 1px solid rgba(255,255,255,0.09);
+  border-radius: 6px;
+  color: #888899;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: all 0.12s;
+}
+.type-btn.active {
+  background: rgba(115,100,255,0.18);
+  border-color: rgba(115,100,255,0.3);
+  color: #b0a8ff;
+}
+.type-btn:hover:not(.active) {
+  background: rgba(255,255,255,0.08);
 }
 
 .path-row {
