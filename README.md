@@ -19,9 +19,7 @@ Get the latest release from the [Releases](https://github.com/rey-martin/OneClic
 
 | Package | Description |
 |---|---|
-| `OneClick.exe` | Standalone portable executable |
-| `OneClick_x64-setup.exe` | NSIS installer (adds Start Menu entry) |
-| `OneClick_x64_en-US.msi` | Windows Installer package |
+| [`OneClick.exe`](https://github.com/rey-martin/OneClick/releases/download/v1.0.0/OneClick.exe) | Standalone portable executable |
 
 **Requires:** [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (included on Windows 10+)
 
@@ -34,10 +32,6 @@ Get the latest release from the [Releases](https://github.com/rey-martin/OneClic
 5. Click **⋮** next to any group to rename or delete it
 6. Drag groups up and down to reorder them
 7. Click **Create shortcut** to place a desktop shortcut for any group
-
-## Screenshots
-
-![OneClick screenshot](screenshots/oneclick.png)
 
 ## Building from Source
 
