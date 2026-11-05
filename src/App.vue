@@ -17,6 +17,14 @@ interface AppEntry {
   path: string
 }
 
+interface LoadGroupsResult {
+  status: 'ok' | 'missing' | 'error'
+  data: unknown
+  message: string | null
+  backup_available: boolean
+  legacy: boolean
+}
+
 function migrateEntry(e: unknown): LaunchEntry {
   if (typeof e === 'string') return { type: 'app', path: e }
   const obj = e as Record<string, unknown>
@@ -26,6 +34,27 @@ function migrateEntry(e: unknown): LaunchEntry {
     path: obj.path as string,
     opener: obj.opener === undefined || obj.opener === null ? null : (obj.opener as string),
   }
+}
+
+function normalizeGroups(data: unknown): GroupEntry[] {
+  if (Array.isArray(data)) {
+    return data.map(g => {
+      const group = g as Record<string, unknown>
+      return {
+        name: String(group.name ?? ''),
+        apps: Array.isArray(group.apps) ? group.apps.map(migrateEntry) : [],
+      }
+    })
+  }
+  if (data && typeof data === 'object') {
+    const obj = data as Record<string, unknown>
+    if (Array.isArray(obj.groups)) return normalizeGroups(obj.groups)
+    return Object.entries(obj).map(([name, apps]) => ({
+      name,
+      apps: Array.isArray(apps) ? apps.map(migrateEntry) : [],
+    }))
+  }
+  return []
 }
 
 const groups = ref<GroupEntry[]>([])
@@ -46,6 +75,10 @@ const renameInput = ref('')
 const dragIndex = ref<number | null>(null)
 const dragOverIndex = ref<number | null>(null)
 const entryType = ref<'app' | 'file'>('app')
+const loadError = ref<string | null>(null)
+const savingDisabled = ref(false)
+const backupAvailable = ref(false)
+let statusTimer: ReturnType<typeof setTimeout> | null = null
 
 
 const groupNames = computed(() => groups.value.map(g => g.name))
@@ -71,40 +104,77 @@ const filteredApps = computed(() => {
 
 async function loadGroups() {
   try {
-    const raw = await invoke<string>('load_groups')
-    const data = JSON.parse(raw)
-    if (Array.isArray(data)) {
-      groups.value = data.map((g: Record<string, unknown>) => ({
-        name: g.name as string,
-        apps: (g.apps as unknown[] ?? []).map(migrateEntry),
-      }))
-      let changed = false
-      for (const g of data) {
-        const ga = g.apps as unknown[]
-        if (ga && ga.some((e: unknown) => typeof e === 'string')) {
-          changed = true
-          break
-        }
-      }
-      if (changed) saveGroups()
-    } else if (typeof data === 'object' && data !== null) {
-      groups.value = Object.entries(data as Record<string, unknown[]>).map(([name, apps]) => ({
-        name,
-        apps: (apps ?? []).map(migrateEntry),
-      }))
-      saveGroups()
+    const result = await invoke<LoadGroupsResult>('load_groups')
+    backupAvailable.value = result.backup_available
+
+    if (result.status === 'error') {
+      groups.value = []
+      selectedGroup.value = null
+      selectedApp.value = null
+      savingDisabled.value = true
+      loadError.value = result.message ?? 'Could not load groups.json'
+      return
     }
-    if (groupNames.value.length > 0) selectedGroup.value = groupNames.value[0]
-  } catch {
+
+    loadError.value = null
+    savingDisabled.value = false
+    groups.value = normalizeGroups(result.data)
+    selectedApp.value = null
+    selectedGroup.value = groupNames.value[0] ?? null
+
+    if (result.status === 'ok' && result.legacy) {
+      await saveGroups()
+    }
+  } catch (e) {
     groups.value = []
+    selectedGroup.value = null
+    selectedApp.value = null
+    savingDisabled.value = true
+    loadError.value = String(e)
   }
 }
 
 async function saveGroups() {
+  if (savingDisabled.value) return
   try {
-    await invoke('save_groups', { data: JSON.stringify(groups.value) })
+    await invoke('save_groups', {
+      data: JSON.stringify({ version: 1, groups: groups.value }),
+    })
   } catch {
     showStatus('Failed to save groups', 'error')
+  }
+}
+
+async function retryLoad() {
+  await loadGroups()
+}
+
+async function restoreFromBackup() {
+  try {
+    const data = await invoke<unknown>('restore_groups')
+    groups.value = normalizeGroups(data)
+    selectedGroup.value = groupNames.value[0] ?? null
+    selectedApp.value = null
+    loadError.value = null
+    savingDisabled.value = false
+    showStatus('Restored from backup', 'success')
+  } catch (e) {
+    showStatus(`Restore failed: ${e}`, 'error')
+  }
+}
+
+async function startFresh() {
+  try {
+    await invoke('start_fresh')
+    groups.value = []
+    selectedGroup.value = null
+    selectedApp.value = null
+    loadError.value = null
+    savingDisabled.value = false
+    backupAvailable.value = false
+    showStatus('Started fresh', 'success')
+  } catch (e) {
+    showStatus(`Could not start fresh: ${e}`, 'error')
   }
 }
 
@@ -336,6 +406,10 @@ onMounted(() => {
 
 onUnmounted(() => {
   document.removeEventListener('click', onDocumentClick)
+  if (statusTimer !== null) {
+    clearTimeout(statusTimer)
+    statusTimer = null
+  }
 })
 
 function appName(path: string) {
@@ -364,9 +438,16 @@ function entryBadge(entry: LaunchEntry): string {
 }
 
 function showStatus(msg: string, type: 'success' | 'error') {
+  if (statusTimer !== null) {
+    clearTimeout(statusTimer)
+  }
   statusMsg.value = msg
   statusType.value = type
-  setTimeout(() => { statusMsg.value = ''; statusType.value = '' }, 2500)
+  statusTimer = setTimeout(() => {
+    statusMsg.value = ''
+    statusType.value = ''
+    statusTimer = null
+  }, 2500)
 }
 </script>
 
@@ -442,6 +523,23 @@ function showStatus(msg: string, type: 'success' | 'error') {
       <div class="main-header">
         <h2 class="main-title">{{ selectedGroup ?? 'Select a group' }}</h2>
         <span v-if="statusMsg" class="status" :class="statusType">{{ statusMsg }}</span>
+      </div>
+
+      <div v-if="loadError" class="load-error">
+        <div class="load-error-text">
+          <strong>Could not load groups</strong>
+          <span>{{ loadError }}</span>
+          <span class="load-error-hint">Saving is disabled so the existing file cannot be overwritten.</span>
+        </div>
+        <div class="load-error-actions">
+          <button class="btn btn-muted btn-sm" @click="retryLoad">Retry</button>
+          <button
+            class="btn btn-muted btn-sm"
+            :disabled="!backupAvailable"
+            @click="restoreFromBackup"
+          >Restore from backup</button>
+          <button class="btn btn-danger btn-sm" @click="startFresh">Start fresh</button>
+        </div>
       </div>
 
       <div class="app-list">
@@ -760,6 +858,36 @@ body.dragging .group-item > * { pointer-events: none; }
 }
 .status.success { background: rgba(40,180,80,0.15); color: #7dd49a; }
 .status.error   { background: rgba(220,60,60,0.15);  color: #e89090; }
+
+.load-error {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border-radius: 8px;
+  background: rgba(220,60,60,0.1);
+  border: 1px solid rgba(220,60,60,0.32);
+  color: #e89090;
+}
+
+.load-error-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.load-error-text strong { color: #f0b0b0; font-size: 13px; font-weight: 600; }
+.load-error-hint { color: #b98a8a; }
+
+.load-error-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
 
 .app-list {
   flex: 1;
