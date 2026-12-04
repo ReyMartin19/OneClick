@@ -19,7 +19,7 @@ Get the latest release from the [Releases](https://github.com/rey-martin/OneClic
 
 | Package | Description |
 |---|---|
-| [`OneClick.exe`](https://github.com/rey-martin/OneClick/releases/download/v1.0.0/OneClick.exe) | Standalone portable executable |
+| [`OneClick.exe`](https://github.com/rey-martin/OneClick/releases/download/v1/OneClick.exe) | Standalone portable executable |
 
 **Requires:** [WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (included on Windows 10+)
 
