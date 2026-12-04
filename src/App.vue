@@ -7,9 +7,13 @@ type LaunchEntry =
   | { type: 'app'; path: string }
   | { type: 'file'; path: string; opener: string | null }
 
+// Entries only carry an id while they are in memory. `toDiskEntry` removes it
+// before anything is serialized.
+type EntryWithId = LaunchEntry & { id: string }
+
 interface GroupEntry {
   name: string
-  apps: LaunchEntry[]
+  apps: EntryWithId[]
 }
 
 interface AppEntry {
@@ -25,45 +29,179 @@ interface LoadGroupsResult {
   legacy: boolean
 }
 
-function migrateEntry(e: unknown): LaunchEntry {
-  if (typeof e === 'string') return { type: 'app', path: e }
-  const obj = e as Record<string, unknown>
-  if (obj.type === 'app') return { type: 'app', path: obj.path as string }
+interface ShortcutOutcome {
+  changed: boolean
+  foreign: boolean
+  message: string
+}
+
+type NormalizeResult =
+  | { ok: true; groups: GroupEntry[]; changed: boolean }
+  | { ok: false; message: string }
+
+let entryIdCounter = 0
+
+function nextEntryId(): string {
+  entryIdCounter += 1
+  return `entry-${entryIdCounter}`
+}
+
+function withId(entry: LaunchEntry): EntryWithId {
+  return { ...entry, id: nextEntryId() }
+}
+
+function toDiskEntry(entry: EntryWithId): LaunchEntry {
+  return entry.type === 'app'
+    ? { type: 'app', path: entry.path }
+    : { type: 'file', path: entry.path, opener: entry.opener }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function normalizeEntry(
+  raw: unknown,
+  groupLabel: string,
+  index: number,
+): { entry: LaunchEntry; changed: boolean } | { error: string } {
+  const where = `${groupLabel}, entry ${index + 1}`
+
+  if (typeof raw === 'string') {
+    if (raw.length === 0) return { error: `${where}: path must be a non-empty string` }
+    return { entry: { type: 'app', path: raw }, changed: true }
+  }
+
+  if (!isRecord(raw)) {
+    return { error: `${where}: expected a path string or an entry object` }
+  }
+
+  if (!('type' in raw)) {
+    // Legacy object form: treated as a file entry and written back with a type.
+    if (typeof raw.path !== 'string' || raw.path.length === 0) {
+      return { error: `${where}: path must be a non-empty string` }
+    }
+    if (raw.opener !== undefined && raw.opener !== null && typeof raw.opener !== 'string') {
+      return { error: `${where}: opener must be a string or null` }
+    }
+    return {
+      entry: { type: 'file', path: raw.path, opener: raw.opener ?? null },
+      changed: true,
+    }
+  }
+
+  if (typeof raw.path !== 'string' || raw.path.length === 0) {
+    return { error: `${where}: path must be a non-empty string` }
+  }
+
+  if (raw.type === 'app') {
+    const changed = Object.keys(raw).some(key => key !== 'type' && key !== 'path')
+    return { entry: { type: 'app', path: raw.path }, changed }
+  }
+
+  if (raw.type === 'file') {
+    if (raw.opener !== undefined && raw.opener !== null && typeof raw.opener !== 'string') {
+      return { error: `${where}: opener must be a string or null` }
+    }
+    const changed =
+      raw.opener === undefined ||
+      Object.keys(raw).some(key => key !== 'type' && key !== 'path' && key !== 'opener')
+    return {
+      entry: { type: 'file', path: raw.path, opener: raw.opener ?? null },
+      changed,
+    }
+  }
+
+  return { error: `${where}: unknown entry type "${String(raw.type)}"` }
+}
+
+function collectRawGroups(
+  data: unknown,
+): { ok: true; groups: unknown[]; changed: boolean } | { ok: false; message: string } {
+  if (Array.isArray(data)) return { ok: true, groups: data, changed: false }
+
+  if (!isRecord(data)) {
+    return { ok: false, message: 'Invalid groups data: expected an array or object' }
+  }
+
+  if ('groups' in data) {
+    if (!Array.isArray(data.groups)) {
+      return { ok: false, message: 'Invalid groups data: "groups" must be an array' }
+    }
+    return { ok: true, groups: data.groups, changed: false }
+  }
+
+  if ('version' in data) {
+    return { ok: false, message: 'Invalid groups data: "groups" must be an array' }
+  }
+
+  // Legacy `{ name: entries[] }` object map.
   return {
-    type: 'file',
-    path: obj.path as string,
-    opener: obj.opener === undefined || obj.opener === null ? null : (obj.opener as string),
+    ok: true,
+    groups: Object.entries(data).map(([name, apps]) => ({ name, apps })),
+    changed: true,
   }
 }
 
-function normalizeGroups(data: unknown): GroupEntry[] {
-  if (Array.isArray(data)) {
-    return data.map(g => {
-      const group = g as Record<string, unknown>
+function normalizeGroups(data: unknown): NormalizeResult {
+  const collected = collectRawGroups(data)
+  if (!collected.ok) return collected
+
+  let changed = collected.changed
+  const groups: GroupEntry[] = []
+
+  for (let groupIndex = 0; groupIndex < collected.groups.length; groupIndex += 1) {
+    const rawGroup = collected.groups[groupIndex]
+    if (!isRecord(rawGroup)) {
+      return { ok: false, message: `Group ${groupIndex + 1}: expected an object` }
+    }
+    if (typeof rawGroup.name !== 'string') {
+      return { ok: false, message: `Group ${groupIndex + 1}: name must be a string` }
+    }
+
+    const groupLabel = `Group "${rawGroup.name}"`
+    if (!Array.isArray(rawGroup.apps)) {
       return {
-        name: String(group.name ?? ''),
-        apps: Array.isArray(group.apps) ? group.apps.map(migrateEntry) : [],
+        ok: false,
+        message: `${groupLabel} (group ${groupIndex + 1}): apps must be an array`,
       }
-    })
+    }
+    if (Object.keys(rawGroup).some(key => key !== 'name' && key !== 'apps')) {
+      changed = true
+    }
+
+    const apps: EntryWithId[] = []
+    for (let entryIndex = 0; entryIndex < rawGroup.apps.length; entryIndex += 1) {
+      const result = normalizeEntry(rawGroup.apps[entryIndex], groupLabel, entryIndex)
+      if ('error' in result) {
+        return { ok: false, message: result.error }
+      }
+      if (result.changed) changed = true
+      apps.push(withId(result.entry))
+    }
+
+    groups.push({ name: rawGroup.name, apps })
   }
-  if (data && typeof data === 'object') {
-    const obj = data as Record<string, unknown>
-    if (Array.isArray(obj.groups)) return normalizeGroups(obj.groups)
-    return Object.entries(obj).map(([name, apps]) => ({
-      name,
-      apps: Array.isArray(apps) ? apps.map(migrateEntry) : [],
-    }))
-  }
-  return []
+
+  return { ok: true, groups, changed }
+}
+
+function entriesMatch(a: LaunchEntry, b: LaunchEntry): boolean {
+  if (a.type !== b.type) return false
+  if (a.path.toLowerCase() !== b.path.toLowerCase()) return false
+  const aOpener = a.type === 'file' ? a.opener : null
+  const bOpener = b.type === 'file' ? b.opener : null
+  return aOpener === bOpener
 }
 
 const groups = ref<GroupEntry[]>([])
 const selectedGroup = ref<string | null>(null)
 const groupNameInput = ref('')
 const appPathInput = ref('')
-const selectedApp = ref<string | null>(null)
+const openerInput = ref('')
+const selectedEntryId = ref<string | null>(null)
 const statusMsg = ref('')
-const statusType = ref<'success' | 'error' | ''>('')
+const statusType = ref<'success' | 'error' | 'warning' | ''>('')
 const creatingShortcut = ref(false)
 const installedApps = ref<AppEntry[]>([])
 const showAppPicker = ref(false)
@@ -85,6 +223,24 @@ const groupNames = computed(() => groups.value.map(g => g.name))
 
 function getGroup(name: string) {
   return groups.value.find(g => g.name === name)
+}
+
+function groupNameError(name: string): string | null {
+  if (!name.trim()) return 'Enter a group name'
+  if (name !== name.trim()) return 'Group name cannot start or end with a space'
+  if ([...name].length > 64) return 'Group name must be 64 characters or fewer'
+  if (/[\u0000-\u001f<>:"/\\|?*]/.test(name)) return 'Group name contains invalid characters'
+  if (name.endsWith('.')) return 'Group name cannot end with a dot'
+  const stem = name.split('.')[0].toUpperCase()
+  if (['CON', 'PRN', 'AUX', 'NUL'].includes(stem) || /^(COM|LPT)[1-9]$/.test(stem)) {
+    return 'That name is reserved by Windows'
+  }
+  return null
+}
+
+function groupNameTaken(name: string, except?: string) {
+  const lower = name.toLowerCase()
+  return groups.value.some(g => g.name !== except && g.name.toLowerCase() === lower)
 }
 
 function groupApps(name: string) {
@@ -110,25 +266,47 @@ async function loadGroups() {
     if (result.status === 'error') {
       groups.value = []
       selectedGroup.value = null
-      selectedApp.value = null
+      selectedEntryId.value = null
       savingDisabled.value = true
       loadError.value = result.message ?? 'Could not load groups.json'
       return
     }
 
+    if (result.status === 'missing') {
+      groups.value = []
+      selectedGroup.value = null
+      selectedEntryId.value = null
+      savingDisabled.value = false
+      loadError.value = null
+      return
+    }
+
+    const normalized = normalizeGroups(result.data)
+    if (!normalized.ok) {
+      groups.value = []
+      selectedGroup.value = null
+      selectedEntryId.value = null
+      savingDisabled.value = true
+      loadError.value = normalized.message
+      return
+    }
+
     loadError.value = null
     savingDisabled.value = false
-    groups.value = normalizeGroups(result.data)
-    selectedApp.value = null
+    groups.value = normalized.groups
+    selectedEntryId.value = null
     selectedGroup.value = groupNames.value[0] ?? null
 
-    if (result.status === 'ok' && result.legacy) {
+    // The Rust side normalizes the file wrapper but not individual entries, so
+    // write back once when migration changed any entry (or a legacy shape was
+    // used). A clean file is never rewritten on load.
+    if (normalized.changed || result.legacy) {
       await saveGroups()
     }
   } catch (e) {
     groups.value = []
     selectedGroup.value = null
-    selectedApp.value = null
+    selectedEntryId.value = null
     savingDisabled.value = true
     loadError.value = String(e)
   }
@@ -138,7 +316,13 @@ async function saveGroups() {
   if (savingDisabled.value) return
   try {
     await invoke('save_groups', {
-      data: JSON.stringify({ version: 1, groups: groups.value }),
+      data: JSON.stringify({
+        version: 1,
+        groups: groups.value.map(group => ({
+          name: group.name,
+          apps: group.apps.map(toDiskEntry),
+        })),
+      }),
     })
   } catch {
     showStatus('Failed to save groups', 'error')
@@ -152,11 +336,19 @@ async function retryLoad() {
 async function restoreFromBackup() {
   try {
     const data = await invoke<unknown>('restore_groups')
-    groups.value = normalizeGroups(data)
+    const normalized = normalizeGroups(data)
+    if (!normalized.ok) {
+      showStatus(`Restore failed: ${normalized.message}`, 'error')
+      return
+    }
+    groups.value = normalized.groups
     selectedGroup.value = groupNames.value[0] ?? null
-    selectedApp.value = null
+    selectedEntryId.value = null
     loadError.value = null
     savingDisabled.value = false
+    if (normalized.changed) {
+      await saveGroups()
+    }
     showStatus('Restored from backup', 'success')
   } catch (e) {
     showStatus(`Restore failed: ${e}`, 'error')
@@ -168,7 +360,7 @@ async function startFresh() {
     await invoke('start_fresh')
     groups.value = []
     selectedGroup.value = null
-    selectedApp.value = null
+    selectedEntryId.value = null
     loadError.value = null
     savingDisabled.value = false
     backupAvailable.value = false
@@ -179,9 +371,14 @@ async function startFresh() {
 }
 
 function addGroup() {
-  const name = groupNameInput.value.trim()
-  if (!name) return showStatus('Enter a group name', 'error')
-  if (getGroup(name)) return showStatus('Group already exists', 'error')
+  const raw = groupNameInput.value
+  const error = groupNameError(raw)
+  if (error) return showStatus(error, 'error')
+
+  const name = raw.trim()
+  if (groupNameTaken(name)) {
+    return showStatus('Group names must be unique (case-insensitive)', 'error')
+  }
 
   groups.value.push({ name, apps: [] })
   selectedGroup.value = name
@@ -190,23 +387,46 @@ function addGroup() {
   showStatus(`Group "${name}" created`, 'success')
 }
 
-function deleteGroup(name: string) {
+async function deleteGroup(name: string) {
   const idx = groups.value.findIndex(g => g.name === name)
   if (idx === -1) return
   if (renaming.value === name) renaming.value = null
   groups.value.splice(idx, 1)
   if (selectedGroup.value === name) {
     selectedGroup.value = groupNames.value[0] ?? null
+    selectedEntryId.value = null
   }
   openMenu.value = null
   saveGroups()
-  showStatus(`Deleted "${name}"`, 'success')
+  await syncDeletedShortcut(name)
+}
+
+async function syncDeletedShortcut(name: string) {
+  try {
+    const outcome = await invoke<ShortcutOutcome>('delete_shortcut', { name })
+    if (outcome.changed) {
+      showStatus(`Deleted "${name}"; shortcut removed`, 'success')
+    } else if (outcome.foreign) {
+      showStatus(`Deleted "${name}". ${outcome.message}`, 'warning')
+    } else {
+      showStatus(`Deleted "${name}"`, 'success')
+    }
+  } catch {
+    showStatus(`Deleted "${name}", but its shortcut could not be removed`, 'warning')
+  }
 }
 
 function selectGroup(name: string) {
   selectedGroup.value = name
-  selectedApp.value = null
+  selectedEntryId.value = null
   openMenu.value = null
+}
+
+function onGroupClick(name: string) {
+  if (renaming.value !== null && renaming.value !== name) {
+    cancelRename()
+  }
+  if (renaming.value !== name) selectGroup(name)
 }
 
 function toggleMenu(name: string) {
@@ -224,22 +444,51 @@ function startRename(name: string) {
   })
 }
 
-function confirmRename(oldName: string) {
-  const newName = renameInput.value.trim()
-  if (!newName || newName === oldName) {
+async function confirmRename(oldName: string) {
+  const raw = renameInput.value
+  if (!raw.trim()) {
+    renaming.value = null
+    return showStatus('Enter a group name', 'error')
+  }
+  const error = groupNameError(raw)
+  if (error) return showStatus(error, 'error')
+
+  const newName = raw.trim()
+  if (newName === oldName) {
     renaming.value = null
     return
   }
-  if (getGroup(newName)) {
-    showStatus('Name already taken', 'error')
-    return
+  if (groupNameTaken(newName, oldName)) {
+    return showStatus('Group names must be unique (case-insensitive)', 'error')
   }
   const entry = getGroup(oldName)
-  if (entry) entry.name = newName
+  if (!entry) {
+    renaming.value = null
+    return
+  }
+  entry.name = newName
   if (selectedGroup.value === oldName) selectedGroup.value = newName
   renaming.value = null
   saveGroups()
-  showStatus(`Renamed to "${newName}"`, 'success')
+  await syncRenamedShortcut(oldName, newName)
+}
+
+async function syncRenamedShortcut(oldName: string, newName: string) {
+  try {
+    const outcome = await invoke<ShortcutOutcome>('rename_shortcut', {
+      oldName,
+      newName,
+    })
+    if (outcome.changed) {
+      showStatus(`Renamed to "${newName}"; shortcut updated`, 'success')
+    } else if (outcome.foreign) {
+      showStatus(`Renamed to "${newName}". ${outcome.message}`, 'warning')
+    } else {
+      showStatus(`Renamed to "${newName}"`, 'success')
+    }
+  } catch {
+    showStatus(`Renamed to "${newName}", but its shortcut could not be updated`, 'warning')
+  }
 }
 
 function cancelRename() {
@@ -298,37 +547,93 @@ function onDragEnd() {
 // ── App / File management ────────────────────────────────────────────────
 
 async function browseForApp() {
-  const filter = entryType.value === 'app'
-    ? [{ name: 'Executable', extensions: ['exe'] }]
-    : [{ name: 'All files', extensions: ['*'] }]
-  const result = await open({ filters: filter, multiple: false })
-  if (result) appPathInput.value = result as string
+  try {
+    const filter = entryType.value === 'app'
+      ? [{ name: 'Executable', extensions: ['exe'] }]
+      : [{ name: 'All files', extensions: ['*'] }]
+    const result = await open({ filters: filter, multiple: false })
+    if (result) appPathInput.value = result as string
+  } catch {
+    showStatus('Could not open file browser', 'error')
+  }
 }
 
-function addApp() {
+async function browseForOpener() {
+  try {
+    const result = await open({
+      filters: [{ name: 'Executable', extensions: ['exe'] }],
+      multiple: false,
+    })
+    if (result) openerInput.value = result as string
+  } catch {
+    showStatus('Could not open file browser', 'error')
+  }
+}
+
+function setEntryType(type: 'app' | 'file') {
+  if (entryType.value === type) return
+  entryType.value = type
+  appPathInput.value = ''
+  openerInput.value = ''
+  showAppPicker.value = false
+}
+
+async function addApp() {
   const path = appPathInput.value.trim()
   if (!path) return showStatus('Enter or browse a path', 'error')
   if (!selectedGroup.value) return showStatus('Select a group first', 'error')
   const entry = getGroup(selectedGroup.value)
-  if (entry && !entry.apps.some(a => a.path === path)) {
-    if (entryType.value === 'app') {
-      entry.apps.push({ type: 'app', path })
-    } else {
-      entry.apps.push({ type: 'file', path, opener: null })
+  if (!entry) return showStatus('Select a group first', 'error')
+
+  let newEntry: LaunchEntry
+  let fileMissing = false
+
+  if (entryType.value === 'app') {
+    newEntry = { type: 'app', path }
+  } else {
+    const opener = openerInput.value.trim() || null
+    if (opener) {
+      if (!opener.toLowerCase().endsWith('.exe')) {
+        return showStatus('Opener must be an .exe file', 'error')
+      }
+      let openerExists = false
+      try {
+        openerExists = await invoke<boolean>('path_exists', { path: opener })
+      } catch {
+        return showStatus('Could not check opener path', 'error')
+      }
+      if (!openerExists) return showStatus('Opener not found', 'error')
     }
-    saveGroups()
+    try {
+      fileMissing = !(await invoke<boolean>('path_exists', { path }))
+    } catch {
+      fileMissing = false
+    }
+    newEntry = { type: 'file', path, opener }
+  }
+
+  if (entry.apps.some(existing => entriesMatch(existing, newEntry))) {
+    return showStatus('That entry is already in this group', 'error')
+  }
+
+  entry.apps.push(withId(newEntry))
+  saveGroups()
+  if (fileMissing) {
+    showStatus('Added, but the file was not found', 'warning')
+  } else {
     showStatus(entryType.value === 'app' ? 'App added' : 'File added', 'success')
   }
   appPathInput.value = ''
+  openerInput.value = ''
 }
 
 function removeApp() {
-  if (!selectedGroup.value || !selectedApp.value) return
+  if (!selectedGroup.value || selectedEntryId.value === null) return
   const entry = getGroup(selectedGroup.value)
   if (entry) {
-    entry.apps = entry.apps.filter(a => a.path !== selectedApp.value)
+    entry.apps = entry.apps.filter(a => a.id !== selectedEntryId.value)
   }
-  selectedApp.value = null
+  selectedEntryId.value = null
   saveGroups()
   showStatus('Removed', 'success')
 }
@@ -338,7 +643,7 @@ async function launchGroup() {
   const apps = groupApps(selectedGroup.value)
   if (apps.length === 0) return showStatus('No entries in this group', 'error')
   try {
-    await invoke('launch_apps', { entries: apps })
+    await invoke('launch_apps', { entries: apps.map(toDiskEntry) })
     showStatus(`Launched ${apps.length} item${apps.length > 1 ? 's' : ''}`, 'success')
   } catch (e) {
     showStatus(String(e), 'error')
@@ -422,9 +727,13 @@ function appDir(path: string) {
   return parts.join('\\')
 }
 
+function openerName(path: string) {
+  return path.split(/[\\/]/).pop()?.replace(/\.exe$/i, '') ?? path
+}
+
 function openerLabel(entry: LaunchEntry): string {
   if (entry.type === 'app') return ''
-  return 'Opens with default app'
+  return entry.opener ? `Opens with ${openerName(entry.opener)}` : 'Opens with default app'
 }
 
 function entrySubtitle(entry: LaunchEntry): string {
@@ -437,7 +746,7 @@ function entryBadge(entry: LaunchEntry): string {
   return 'F'
 }
 
-function showStatus(msg: string, type: 'success' | 'error') {
+function showStatus(msg: string, type: 'success' | 'error' | 'warning') {
   if (statusTimer !== null) {
     clearTimeout(statusTimer)
   }
@@ -469,7 +778,7 @@ function showStatus(msg: string, type: 'success' | 'error') {
               dragging: dragIndex === idx
             }"
             :draggable="renaming !== name"
-            @click="renaming !== name && selectGroup(name)"
+            @click="onGroupClick(name)"
             @dragstart="onDragStart(idx, $event)"
             @dragenter="onDragEnter(idx, $event)"
             @dragover="onDragOver(idx, $event)"
@@ -545,24 +854,27 @@ function showStatus(msg: string, type: 'success' | 'error') {
       <div class="app-list">
         <div
           v-for="entry in currentApps"
-          :key="entry.path"
+          :key="entry.id"
           class="app-item"
           :class="{
-            selected: selectedApp === entry.path,
+            selected: selectedEntryId === entry.id,
             'app-item--file': entry.type === 'file'
           }"
-          @click="selectedApp = entry.path"
+          @click="selectedEntryId = entry.id"
         >
           <div class="app-icon" :class="{ 'app-icon--file': entry.type === 'file' }">
             {{ entryBadge(entry) }}
           </div>
           <div class="app-info">
             <span class="app-label">{{ appName(entry.path) }}</span>
-            <span class="app-path">{{ entrySubtitle(entry) }}</span>
+            <span
+              class="app-path"
+              :title="entry.type === 'file' && entry.opener ? entry.opener : undefined"
+            >{{ entrySubtitle(entry) }}</span>
           </div>
           <button
             class="app-remove"
-            @click.stop="selectedApp = entry.path; removeApp()"
+            @click.stop="selectedEntryId = entry.id; removeApp()"
             title="Remove"
           >✕</button>
         </div>
@@ -581,12 +893,12 @@ function showStatus(msg: string, type: 'success' | 'error') {
           <button
             class="type-btn"
             :class="{ active: entryType === 'app' }"
-            @click="entryType = 'app'"
+            @click="setEntryType('app')"
           >App</button>
           <button
             class="type-btn"
             :class="{ active: entryType === 'file' }"
-            @click="entryType = 'file'"
+            @click="setEntryType('file')"
           >File</button>
         </div>
         <div class="path-row">
@@ -626,6 +938,26 @@ function showStatus(msg: string, type: 'success' | 'error') {
                 v-if="!loadingApps && filteredApps.length === 0"
                 class="picker-empty"
               >No apps found</div>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="entryType === 'file'" class="opener-row">
+          <p class="input-label">Open with (optional)</p>
+          <div class="path-row">
+            <input
+              v-model="openerInput"
+              class="input"
+              placeholder="Default app"
+              @keyup.enter="addApp"
+            />
+            <div class="btn-group">
+              <button class="btn btn-muted btn-sm" @click="browseForOpener">Browse</button>
+              <button
+                v-if="openerInput.trim()"
+                class="btn btn-muted btn-sm"
+                @click="openerInput = ''"
+              >Clear</button>
             </div>
           </div>
         </div>
@@ -855,9 +1187,15 @@ body.dragging .group-item > * { pointer-events: none; }
   font-size: 12px;
   padding: 3px 10px;
   border-radius: 20px;
+  white-space: pre-line;
+  text-align: right;
+  line-height: 1.45;
+  max-width: 60%;
+  overflow-wrap: anywhere;
 }
 .status.success { background: rgba(40,180,80,0.15); color: #7dd49a; }
 .status.error   { background: rgba(220,60,60,0.15);  color: #e89090; }
+.status.warning { background: rgba(230,170,60,0.15); color: #e0bd7a; }
 
 .load-error {
   display: flex;
