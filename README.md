@@ -15,7 +15,7 @@ Launch multiple applications with a single click. Organize your apps into named 
 
 ## Download
 
-Get the latest release from the [Releases](https://github.com/rey-martin/OneClick/releases) page.
+Get the latest release from the [Releases](https://github.com/ReyMartin19/OneClick/releases) page.
 
 | Package | Description |
 |---|---|
